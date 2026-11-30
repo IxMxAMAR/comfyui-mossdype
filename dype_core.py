@@ -240,32 +240,6 @@ def axis_bandwidth(x0: torch.Tensor, axis: int, hi: float = 0.9,
     return idx / max(ac.shape[-1] - 1, 1)
 
 
-def spectral_stats(x0: torch.Tensor, axis: int, f_base: float = 0.2,
-                   noise_floor: bool = True) -> dict:
-    """Diagnostic summary of the spectrum along one axis.
-
-    ``centroid`` and the bandwidths are fractions of Nyquist; ``oob`` is the
-    share of AC energy above ``f_base`` (the model's training band).
-    """
-    ac = _axis_psd(x0, axis, noise_floor)
-    n = ac.shape[-1]
-    if n <= 1:
-        return {"bw50": 0.0, "bw70": 0.0, "bw90": 0.0, "centroid": 0.0,
-                "oob": 0.0, "ac": 0.0}
-    freqs = torch.arange(1, n + 1, device=ac.device, dtype=ac.dtype) / n
-    total = ac.sum(-1).clamp_min(1e-12)
-
-    out = {}
-    cum = ac.cumsum(-1) / total.unsqueeze(-1)
-    for q in (0.5, 0.7, 0.9):
-        idx = (cum >= q).float().argmax(-1).float()
-        out[f"bw{int(q*100)}"] = float((idx / max(n - 1, 1)).mean().item())
-    out["centroid"] = float(((ac * freqs).sum(-1) / total).mean().item())
-    out["oob"] = float((ac * (freqs > f_base)).sum(-1).div(total).mean().item())
-    out["ac"] = float(total.mean().item())
-    return out
-
-
 def spectral_bandwidths(x0: torch.Tensor, hi: float = 0.9) -> tuple[float, float]:
     """Raw (unclamped) h/w bandwidths as fractions of Nyquist."""
     bh = float(axis_bandwidth(x0, 2, hi).mean().item())
@@ -408,17 +382,6 @@ def mscale_for(cfg: DyPEConfig, scale: float, kappa: float) -> float:
 # --------------------------------------------------------------------------- #
 # MOSS-Image position encoding
 # --------------------------------------------------------------------------- #
-def _positions(h: int, w: int, text_len: int) -> torch.Tensor:
-    """(r, f, h, w) coordinates in the layout MOSS-Image was trained on."""
-    n = h * w
-    ids = torch.zeros(n + text_len, 4, dtype=torch.float64)
-    ids[:n, 1] = float(text_len)
-    ids[:n, 2] = (torch.arange(h, dtype=torch.float64) - (h - 1) / 2.0).repeat_interleave(w)
-    ids[:n, 3] = (torch.arange(w, dtype=torch.float64) - (w - 1) / 2.0).repeat(h)
-    ids[n:, 1] = torch.arange(text_len, dtype=torch.float64)
-    return ids
-
-
 def effective_scales(h: int, w: int, cfg: DyPEConfig) -> tuple[float, float]:
     """The (h, w) frequency-scale factors this config actually uses.
 
@@ -439,24 +402,19 @@ def effective_scales(h: int, w: int, cfg: DyPEConfig) -> tuple[float, float]:
             max(float(w) / cfg.base_patches, 1.0))
 
 
-def build_pe(h: int, w: int, text_len: int, device, cfg: DyPEConfig,
-             kappa_h: float, kappa_w: float | None = None) -> torch.Tensor:
-    """Return the RoPE tensor in the exact layout ``MOSSImage.rope`` produces.
+def apply_dype(pe: torch.Tensor, h: int, w: int, text_len: int, cfg: DyPEConfig,
+               kappa_h: float, kappa_w: float, rope_options: dict) -> torch.Tensor:
+    """Swap DyPE-M frequencies into the h/w axes of the image tokens of ``MOSSImage.rope``.
 
-    Shape: ``[1, h*w + text_len, 1, n_bands * 4, 2, 2]``, each 2x2 block being
-    ``[[cos, -sin], [sin, cos]]`` for one (axis, band) pair.
+    ``pe`` is ``[1, N, 1, n_bands * 4, 2, 2]`` (axes r, f, h, w), each 2x2 block being
+    ``[[cos, -sin], [sin, cos]]``; the image is the first ``h * w`` tokens, the text the
+    next ``text_len``.  The text's h/w blocks get the same attention temperature as the
+    image; edit references and the r/f axes keep what the model computed.
 
     ``kappa_h`` / ``kappa_w`` are the per-axis scaling strengths, which lets the
     spectral scheduler treat the two image axes independently.
     """
-    if kappa_w is None:
-        kappa_w = kappa_h
-    ids = _positions(h, w, text_len)
     nb = cfg.n_bands
-
-    scale_h = max(float(h) / cfg.base_patches, 1.0)
-    scale_w = max(float(w) / cfg.base_patches, 1.0)
-
     # Absolute reference: base_resolution is a fixed pixel count, so the effective
     # extrapolation strength grows with the output size -- a base that looks right at
     # 6.5 MP overshoots at 8 MP.  target_scale pins the strength instead: scale is
@@ -464,35 +422,25 @@ def build_pe(h: int, w: int, text_len: int, device, cfg: DyPEConfig,
     # isotropic_scale derives one scale from the area, which also keeps the aspect
     # ratio (see effective_scales).
     scale_h, scale_w = effective_scales(h, w, cfg)
-
-    bands_base = _base_bands(cfg)
     builder = {"ntk": ntk_bands, "uniform": uniform_bands}.get(cfg.method, yarn_bands)
 
-    if cfg.axes in ("both", "h") and scale_h > 1.0 and kappa_h > 0.0:
-        bands_h = builder(cfg, scale_h, kappa_h)
-        ms_h = mscale_for(cfg, scale_h, kappa_h)
-    else:
-        bands_h, ms_h = bands_base, 1.0
+    # the image coordinates MOSSImage.rope uses: centred, shifted by rope_options, a zero scale collapses the axis
+    pos_h = ((torch.arange(h, dtype=torch.float64) - (h - 1) / 2.0) * float(rope_options.get("scale_y", 1.0) != 0)
+             + rope_options.get("shift_y", 0.0)).repeat_interleave(w)
+    pos_w = ((torch.arange(w, dtype=torch.float64) - (w - 1) / 2.0) * float(rope_options.get("scale_x", 1.0) != 0)
+             + rope_options.get("shift_x", 0.0)).repeat(h)
 
-    if cfg.axes in ("both", "w") and scale_w > 1.0 and kappa_w > 0.0:
-        bands_w = builder(cfg, scale_w, kappa_w)
-        ms_w = mscale_for(cfg, scale_w, kappa_w)
-    else:
-        bands_w, ms_w = bands_base, 1.0
-
-    per_axis = ((bands_base, 1.0), (bands_base, 1.0), (bands_h, ms_h), (bands_w, ms_w))
-
-    blocks = []
-    for axis, (bands, ms) in enumerate(per_axis):
-        phase = ids[:, axis].unsqueeze(-1) * bands.unsqueeze(0)  # [N, nb]
-        cos = phase.cos() * ms
-        sin = phase.sin() * ms
-        mats = torch.stack([cos, -sin, sin, cos], dim=-1)        # [N, nb, 4]
-        blocks.append(mats.reshape(-1, nb, 2, 2))
-
-    pe = torch.cat(blocks, dim=1)                                # [N, 4*nb, 2, 2]
-    pe = pe.unsqueeze(0).unsqueeze(1).transpose(1, 2)            # [1, N, 1, 4*nb, 2, 2]
-    return pe.to(device=device, dtype=torch.float32).contiguous()
+    for axis, on, scale, kappa, pos in ((2, cfg.axes in ("both", "h"), scale_h, kappa_h, pos_h),
+                                        (3, cfg.axes in ("both", "w"), scale_w, kappa_w, pos_w)):
+        if not on or scale <= 1.0 or kappa <= 0.0:
+            continue
+        phase = pos.unsqueeze(-1) * builder(cfg, scale, kappa).unsqueeze(0)  # [h*w, nb]
+        mats = torch.stack([phase.cos(), -phase.sin(), phase.sin(), phase.cos()], dim=-1)
+        ms = mscale_for(cfg, scale, kappa)
+        sl = slice(axis * nb, (axis + 1) * nb)
+        pe[0, :h * w, 0, sl] = mats.mul_(ms).reshape(-1, nb, 2, 2).to(device=pe.device, dtype=pe.dtype)
+        pe[0, h * w:h * w + text_len, 0, sl] *= ms
+    return pe
 
 
 # --------------------------------------------------------------------------- #

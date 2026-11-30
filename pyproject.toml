@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-mossdype"
 description = "Dynamic position extrapolation for MOSS-Image: render well past the model's 4 MP training range without retraining."
-version = "1.0.2"
+version = "1.1.0"
 license = { file = "LICENSE" }
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,3 +14,4 @@ Repository = "https://github.com/IxMxAMAR/comfyui-mossdype"
 PublisherId = "ixmxamar"
 DisplayName = "MOSS-Image DyPE-M"
 Icon = ""
+requires-comfyui = ">=0.43.0"

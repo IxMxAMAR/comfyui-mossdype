@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import math
-import os
-import time
 import torch
 
 import comfy.model_base
@@ -13,23 +10,9 @@ import comfy.patcher_extension as pe
 
 from .dype_core import (
     AXES, METHODS, MSCALE_MODES, SCHEDULES,
-    DyPEConfig, build_pe, compute_kappa, compute_kappa_pair, describe_schedule,
-    effective_scales, spectral_bandwidths, spectral_detail, spectral_stats,
+    DyPEConfig, apply_dype, compute_kappa_pair, describe_schedule,
+    spectral_bandwidths, spectral_detail,
 )
-
-_TRACE_PATH = os.environ.get("MOSS_DYPE_TRACE")
-
-
-def _trace(record: dict) -> None:
-    path = os.environ.get("MOSS_DYPE_TRACE") or _TRACE_PATH
-    if not path:
-        return
-    try:
-        record.setdefault("t", round(time.time(), 3))
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record) + "\n")
-    except Exception:
-        pass
 
 
 # --------------------------------------------------------------------------- #
@@ -40,18 +23,6 @@ def _is_moss(model) -> bool:
         return isinstance(model, comfy.model_base.MOSSImage)
     except Exception:
         return False
-
-
-def _model_geometry(diffusion_model) -> tuple[int, float]:
-    """(head_dim, rope theta) straight off the loaded module."""
-    head_dim, theta = 128, 10000.0
-    embed = getattr(diffusion_model, "pe_embedder", None)
-    if embed is not None:
-        axes = getattr(embed, "axes_dim", None)
-        if axes:
-            head_dim = int(sum(axes))
-        theta = float(getattr(embed, "theta", theta))
-    return head_dim, theta
 
 
 def _step_from_sigmas(sigmas, sigma: float):
@@ -67,18 +38,11 @@ def _step_from_sigmas(sigmas, sigma: float):
 def _make_rope(original, cfg: DyPEConfig, kappa_h: float, kappa_w: float):
     """Wrap ``MOSSImage.rope`` so the h/w axes use DyPE-M frequencies."""
 
-    def rope(h, w, text_len, device):
-        if kappa_h <= 0.0 and kappa_w <= 0.0:
-            return original(h, w, text_len, device)
-        out = build_pe(h, w, text_len, device, cfg, kappa_h, kappa_w)
-        if _TRACE_PATH:
-            base = build_pe(h, w, text_len, device, cfg, 0.0, 0.0)
-            s_h, s_w = effective_scales(h, w, cfg)
-            _trace({"event": "rope", "lat_h": h, "lat_w": w, "text_len": text_len,
-                    "kappa_h": round(kappa_h, 5), "kappa_w": round(kappa_w, 5),
-                    "pe_delta": round(float((out - base).abs().mean()), 6),
-                    "scale_h": round(s_h, 4), "scale_w": round(s_w, 4)})
-        return out
+    def rope(h, w, text_len, device, transformer_options={}, ref_shapes=(), f_offset=0):
+        out = original(h, w, text_len, device, transformer_options, ref_shapes, f_offset)
+        if h * w == 0 or (kappa_h <= 0.0 and kappa_w <= 0.0):
+            return out
+        return apply_dype(out, h, w, text_len, cfg, kappa_h, kappa_w, transformer_options.get("rope_options", {}))
 
     return rope
 
@@ -88,9 +52,7 @@ def _make_wrapper(cfg: DyPEConfig, stats: dict):
 
     def wrapper(executor, x, timestep, context, transformer_options={}, **kwargs):
         dm = executor.class_obj
-        original = getattr(dm, "rope", None)
-        if original is None or not hasattr(dm, "pe_embedder"):
-            return executor(x, timestep, context, transformer_options, **kwargs)
+        original = dm.rope
 
         try:
             sigma = float(timestep.detach().reshape(-1)[0]) if torch.is_tensor(timestep) \
@@ -121,13 +83,6 @@ def _make_wrapper(cfg: DyPEConfig, stats: dict):
                                       (detail_h, detail_w), stats.get("bw"))
         stats["sigma"], stats["step"], stats["total"] = sigma, step, total
         stats["kappa"] = (k_h, k_w)
-        _trace({"event": "step", "step": step, "total": total,
-                "sigma": round(sigma, 5), "kappa_h": round(k_h, 5),
-                "kappa_w": round(k_w, 5),
-                "detail_h": None if detail_h is None else round(detail_h, 4),
-                "detail_w": None if detail_w is None else round(detail_w, 4),
-                "scale_h": round(s_h, 4), "scale_w": round(s_w, 4),
-                "schedule": cfg.schedule})
 
         dm.rope = _make_rope(original, cfg, k_h, k_w)
         try:
@@ -142,12 +97,6 @@ def _make_wrapper(cfg: DyPEConfig, stats: dict):
                     x0 = (x - sigma * out).float()
                     stats["detail"] = spectral_detail(x0, (s_h, s_w), cfg.spectral_hi)
                     stats["bw"] = spectral_bandwidths(x0, cfg.spectral_hi)
-                    if _TRACE_PATH or os.environ.get("MOSS_DYPE_TRACE"):
-                        sh = spectral_stats(x0, 2, 0.5 / max(s_h, 1.0))
-                        sw = spectral_stats(x0, 3, 0.5 / max(s_w, 1.0))
-                        _trace({"event": "spectrum", "step": step,
-                                "h": {k: round(v, 4) for k, v in sh.items()},
-                                "w": {k: round(v, 4) for k, v in sw.items()}})
             except Exception:
                 stats["detail"] = (None, None)
         return out
@@ -231,8 +180,7 @@ class MossDyPEPatch:
                 f"(got {type(model.model).__name__})."
             )
 
-        dm = model.model.diffusion_model
-        head_dim, theta = _model_geometry(dm)
+        head_dim = sum(model.model.diffusion_model.rope_axes_dim)
 
         cfg = DyPEConfig(
             enabled=enabled, method=method, schedule=schedule,
@@ -243,7 +191,7 @@ class MossDyPEPatch:
             start_percent=float(start_percent), end_percent=float(end_percent),
             axes=axes, fix_ramp_clamp=bool(fix_ramp_clamp),
             spectral_weight=float(spectral_weight), spectral_hi=float(spectral_hi),
-            patch_size=16, theta=theta, head_dim=head_dim,
+            patch_size=16, head_dim=head_dim,
         )
 
         if cfg.target_scale > 0.0:

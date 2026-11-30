@@ -17,7 +17,8 @@ comfy node install comfyui-mossdype
 ```
 
 Or clone this repo into `ComfyUI/custom_nodes/` and restart. No extra dependencies — it only
-uses what ComfyUI already ships.
+uses what ComfyUI already ships. Needs ComfyUI 0.43.0 or newer. With MOSS-Image edit, the
+reference images keep their trained frequencies; only the generated image is extrapolated.
 
 ## Nodes
 
