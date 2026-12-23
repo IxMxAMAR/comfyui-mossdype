@@ -42,7 +42,7 @@ byte-identical to not having the node at all, so it's safe to leave wired in.
 | `isotropic_scale` | `true` | Derives one scale from the pixel area and applies it to both axes. Leave it on. |
 | `base_resolution` | `2048` | The resolution the model "believes" it is rendering at. Only used when `target_scale = 0`. |
 | `method` | `yarn` | `yarn` is the paper's branch. `uniform` scales all frequency bands alike (milder). `ntk` is the smoothest. |
-| `schedule` | `adaptive` | How κ decays over the run. `adaptive` measures the h/w ratio per step; `hybrid` is the pure analytic curve; `sigma` is the paper's own κ = σ². |
+| `schedule` | `adaptive` | How κ decays over the run. `adaptive` and `hybrid` give the same result: an analytic curve from noise level and progress, equal for height and width. `aniso` adjusts the height/width ratio of that curve from the measured spectrum, and `spectral` mixes the measurement into the curve itself. `sigma` is the paper's own κ = σ². |
 | `lambda_s` | `1.0` | Overall strength multiplier. |
 | `lambda_t` | `2.0` | Decay exponent. |
 | `start_percent` | `0.0` | `0.125` skips step 0, which is the step that commits the layout. |
@@ -50,8 +50,8 @@ byte-identical to not having the node at all, so it's safe to leave wired in.
 | `axes` | `both` | Apply to `h`, `w`, or both. |
 | `fix_ramp_clamp` | `true` | See below. Leave on. |
 | `mscale_mode` | `kappa` | `kappa` ties the attention temperature to the effective scale. `vanilla` is the reference behaviour. |
-| `spectral_weight` | `0.5` | How much the measured spectrum is trusted vs the analytic curve (adaptive schedule only). |
-| `spectral_hi` | `0.9` | Cumulative energy fraction that defines the measured bandwidth. |
+| `spectral_weight` | `0.5` | How much the measured spectrum is trusted vs the analytic curve (`aniso` and `spectral` only). |
+| `spectral_hi` | `0.9` | Cumulative energy fraction that defines the measured bandwidth (`aniso` and `spectral` only). |
 
 Lower `target_scale` = milder extrapolation = less object inflation. **1.2–1.3 is the sweet
 spot** in my testing; 2.5 and up inflates large objects noticeably and starts inventing detail.
@@ -124,7 +124,7 @@ and a note on the canvas explaining the settings. Load it from the workflow brow
 
 DyPE is by Issachar, Yariv et al. — [arXiv 2510.20766](https://arxiv.org/abs/2510.20766). The
 YaRN ramps, κ schedule and `mscale` are theirs. Everything about the 4-axis MOSS port, the two
-geometry bugs and the `adaptive` schedule is from my own testing.
+geometry bugs and the measured schedules (`aniso`, `spectral`) is from my own testing.
 
 ## License
 
